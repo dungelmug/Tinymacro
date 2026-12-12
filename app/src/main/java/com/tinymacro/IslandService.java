@@ -65,7 +65,7 @@ public class IslandService extends Service {
 
         build();
         args = new Shizuku.UserServiceArgs(new ComponentName(getPackageName(), InputService.class.getName()))
-                .daemon(false).processNameSuffix("input").version(4);
+                .daemon(false).processNameSuffix("input").version(5);
         try { Shizuku.bindUserService(args, connection); }
         catch (Exception e) { message = "Shizuku error: " + e.getMessage(); }
         handler.post(tick);
@@ -266,7 +266,8 @@ public class IslandService extends Service {
 
     private void save() throws Exception {
         int size = input.size();
-        if (size > 0) {
+        boolean hasInput = size > 2 * 17; // more than the start and end marks
+        if (hasInput) {
             try (FileOutputStream out = new FileOutputStream(file())) {
                 for (int at = 0; at < size; ) {
                     byte[] chunk = input.read(at);
@@ -276,7 +277,7 @@ public class IslandService extends Service {
             }
         }
         saved = input.recordings();
-        message = size > 0 ? "Saved " + size / 17 + " events" : "Recorded nothing";
+        message = hasInput ? "Saved " + (size / 17 - 2) + " events" : "Recorded nothing";
     }
 
     private void play() {

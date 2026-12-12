@@ -55,11 +55,20 @@ public class InputService extends IInputService.Stub {
         if (state != IDLE) return;
         error = "";
         data.reset();
+        mark();
         state = RECORDING;
     }
 
+    /**
+     * An empty entry at the start and end of a recording, so waiting before the first input
+     * and after the last one is replayed too. Same clock as the input event times.
+     */
+    private void mark() {
+        save(System.currentTimeMillis() * 1000, 255, (short) 0x7fff, (short) 0, 0);
+    }
+
     private synchronized void stopCurrent() {
-        if (state == RECORDING) { state = IDLE; recordings++; }
+        if (state == RECORDING) { mark(); state = IDLE; recordings++; }
         else if (state == PLAYING) stop = true;
         else playRequests++; // idle: the app starts playback with its current settings
     }
@@ -124,7 +133,7 @@ public class InputService extends IInputService.Stub {
                 for (int i = 0; loops == 0 ? !stop : i < loops && !stop; i++) {
                     play(macro, speed, player);
                     player.cancel(); // never carry a held finger into the next round
-                    pause(SystemClock.elapsedRealtimeNanos() + 500_000_000L);
+                    pause(SystemClock.elapsedRealtimeNanos() + 20_000_000L);
                 }
             } catch (Exception e) {
                 Throwable cause = e.getCause() != null ? e.getCause() : e;

@@ -12,7 +12,7 @@ import java.util.*;
 /** Runs in a Shizuku process with shell rights, so it can use /dev/input directly. */
 public class InputService extends IInputService.Stub {
     private static final int EV_SYN = 0, EV_KEY = 1, EV_ABS = 3;
-    private static final int KEY_VOLUMEDOWN = 114, BTN_TOUCH = 0x14a;
+    private static final int KEY_VOLUMEDOWN = 114, KEY_VOLUMEUP = 115, BTN_TOUCH = 0x14a;
     private static final int ABS_MT_SLOT = 0x2f, ABS_MT_TRACKING_ID = 0x39;
     /** Saved event: long micros, byte device, short type, short code, int value. */
     private static final int RECORD = 17, CHUNK = RECORD * 4000;
@@ -20,13 +20,16 @@ public class InputService extends IInputService.Stub {
     private final int eventSize = timeSize + 8;
 
     private final ByteArrayOutputStream data = new ByteArrayOutputStream();
-    private volatile boolean busy, stop;
+    private static final int IDLE = 0, RECORDING = 1, PLAYING = 2;
+    private volatile int state = IDLE, recordings;
+    private volatile boolean stop, listening;
     private volatile String error = "";
 
     public InputService() {}
 
     public void destroy() { System.exit(0); }
-    public boolean isBusy() { return busy; }
+    public int state() { return state; }
+    public int recordings() { return recordings; }
     public String lastError() { return error; }
     public synchronized int size() { return data.size(); }
     public synchronized void clear() { data.reset(); }
@@ -36,31 +39,43 @@ public class InputService extends IInputService.Stub {
         return Arrays.copyOfRange(all, offset, Math.min(all.length, offset + CHUNK));
     }
 
-    public synchronized void startRecording() {
-        if (busy) return;
-        busy = true; stop = false; error = ""; data.reset();
+    /** Watches the hardware for the whole life of the helper, so Volume Up works anywhere. */
+    public synchronized void listen() {
+        if (listening) return;
+        listening = true;
         new Thread(() -> {
-            try { watch(true); }
-            catch (Exception e) { error = "Record failed: " + e; }
-            finally { busy = false; }
+            try { watch(); }
+            catch (Exception e) { error = "Cannot read input: " + e; }
+            finally { listening = false; }
         }).start();
     }
 
-    /** Reads every input device until Volume Down is pressed (or playback ends). */
-    private void watch(boolean save) throws Exception {
+    public synchronized void startRecording() {
+        if (state != IDLE) return;
+        error = "";
+        data.reset();
+        state = RECORDING;
+    }
+
+    private synchronized void stopCurrent() {
+        if (state == RECORDING) { state = IDLE; recordings++; }
+        else if (state == PLAYING) stop = true;
+    }
+
+    private void watch() throws Exception {
         List<FileDescriptor> fds = new ArrayList<>();
         List<Integer> ids = new ArrayList<>();
         String[] names = new File("/dev/input").list();
         if (names == null) throw new IOException("cannot list /dev/input");
+        String failed = "";
         for (String name : names) {
             if (!name.startsWith("event")) continue;
             try {
                 fds.add(Os.open("/dev/input/" + name, OsConstants.O_RDONLY | OsConstants.O_NONBLOCK, 0));
                 ids.add(Integer.parseInt(name.substring(5)));
-            } catch (Exception e) { error = "Cannot read " + name + ": " + e.getMessage(); }
+            } catch (Exception e) { failed = name + ": " + e.getMessage(); }
         }
-        if (fds.isEmpty()) throw new IOException("no readable input devices. " + error);
-        error = "";
+        if (fds.isEmpty()) throw new IOException("no readable input devices. " + failed);
         StructPollfd[] polls = new StructPollfd[fds.size()];
         for (int i = 0; i < polls.length; i++) {
             polls[i] = new StructPollfd();
@@ -68,28 +83,25 @@ public class InputService extends IInputService.Stub {
             polls[i].events = (short) OsConstants.POLLIN;
         }
         byte[] buf = new byte[eventSize * 64];
-        try {
-            while (!stop) {
-                if (Os.poll(polls, 100) <= 0) continue;
-                for (int i = 0; i < polls.length; i++) {
-                    if ((polls[i].revents & OsConstants.POLLIN) == 0) continue;
-                    int n = Os.read(fds.get(i), buf, 0, buf.length);
-                    ByteBuffer b = ByteBuffer.wrap(buf, 0, n).order(ByteOrder.nativeOrder());
-                    while (b.remaining() >= eventSize) {
-                        long sec = timeSize == 16 ? b.getLong() : b.getInt();
-                        long usec = timeSize == 16 ? b.getLong() : b.getInt();
-                        short type = b.getShort(), code = b.getShort();
-                        int value = b.getInt();
-                        if (type == EV_KEY && code == KEY_VOLUMEDOWN) {
-                            if (value == 1) stop = true;
-                            continue; // the stop key is never saved
-                        }
-                        if (save) save(sec * 1_000_000 + usec, ids.get(i), type, code, value);
+        while (true) {
+            if (Os.poll(polls, 100) <= 0) continue;
+            for (int i = 0; i < polls.length; i++) {
+                if ((polls[i].revents & OsConstants.POLLIN) == 0) continue;
+                int n = Os.read(fds.get(i), buf, 0, buf.length);
+                ByteBuffer b = ByteBuffer.wrap(buf, 0, n).order(ByteOrder.nativeOrder());
+                while (b.remaining() >= eventSize) {
+                    long sec = timeSize == 16 ? b.getLong() : b.getInt();
+                    long usec = timeSize == 16 ? b.getLong() : b.getInt();
+                    short type = b.getShort(), code = b.getShort();
+                    int value = b.getInt();
+                    if (type == EV_KEY && (code == KEY_VOLUMEDOWN || code == KEY_VOLUMEUP)) {
+                        if (value == 1 && code == KEY_VOLUMEUP) startRecording();
+                        if (value == 1 && code == KEY_VOLUMEDOWN) stopCurrent();
+                        continue; // control keys are never saved
                     }
+                    if (state == RECORDING) save(sec * 1_000_000 + usec, ids.get(i), type, code, value);
                 }
             }
-        } finally {
-            for (FileDescriptor fd : fds) Os.close(fd);
         }
     }
 
@@ -100,13 +112,9 @@ public class InputService extends IInputService.Stub {
     }
 
     public synchronized void startPlayback(int loops, float speed) {
-        if (busy || data.size() == 0) return;
-        busy = true; stop = false; error = "";
+        if (state != IDLE || data.size() == 0) return;
+        state = PLAYING; stop = false; error = "";
         byte[] macro = data.toByteArray();
-        Thread watcher = new Thread(() -> {
-            try { watch(false); } catch (Exception e) { error = "Stop key unavailable: " + e; }
-        });
-        watcher.start();
         new Thread(() -> {
             Map<Integer, FileDescriptor> out = new HashMap<>();
             Map<Integer, Set<Integer>> touching = new HashMap<>();
@@ -119,9 +127,7 @@ public class InputService extends IInputService.Stub {
                 error = "Playback failed: " + e;
             } finally {
                 release(out, touching);
-                stop = true;
-                try { watcher.join(); } catch (InterruptedException ignored) {}
-                busy = false;
+                state = IDLE;
             }
         }).start();
     }

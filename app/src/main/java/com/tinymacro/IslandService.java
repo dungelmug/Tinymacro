@@ -1,0 +1,234 @@
+package com.tinymacro;
+
+import android.app.*;
+import android.content.*;
+import android.content.pm.ServiceInfo;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.os.*;
+import android.view.*;
+import android.widget.*;
+import java.io.*;
+import java.nio.file.Files;
+import java.util.Arrays;
+import rikka.shizuku.Shizuku;
+
+/** The floating island. Stays in the foreground so Android does not freeze the app. */
+public class IslandService extends Service {
+    private static final int[] LOOPS = {1, 5, 10, 0};
+    private static final float[] SPEEDS = {1f, 2f, 0.5f};
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private WindowManager windows;
+    private WindowManager.LayoutParams params;
+    private LinearLayout island, panel;
+    private TextView pill;
+    private IInputService input;
+    private Shizuku.UserServiceArgs args;
+    private int loop, speed, saved, lastState, countdown;
+    private String message = "Connecting to Shizuku…";
+
+    private final ServiceConnection connection = new ServiceConnection() {
+        public void onServiceConnected(ComponentName c, IBinder b) {
+            input = IInputService.Stub.asInterface(b);
+            try {
+                input.listen();
+                saved = input.recordings();
+                message = "Ready";
+            } catch (RemoteException e) { message = e.toString(); }
+        }
+        public void onServiceDisconnected(ComponentName c) {
+            input = null;
+            message = "Helper stopped. Close and reopen.";
+        }
+    };
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override public void onCreate() {
+        super.onCreate();
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel("island", "Floating controls",
+                NotificationManager.IMPORTANCE_LOW));
+        Notification n = new Notification.Builder(this, "island")
+                .setContentTitle("TinyMacro is running")
+                .setSmallIcon(android.R.drawable.ic_media_play).build();
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else startForeground(1, n);
+
+        build();
+        args = new Shizuku.UserServiceArgs(new ComponentName(getPackageName(), InputService.class.getName()))
+                .daemon(false).processNameSuffix("input").version(2);
+        try { Shizuku.bindUserService(args, connection); }
+        catch (Exception e) { message = "Shizuku error: " + e.getMessage(); }
+        handler.post(tick);
+    }
+
+    private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+    private void build() {
+        windows = getSystemService(WindowManager.class);
+        island = new LinearLayout(this);
+        island.setOrientation(LinearLayout.VERTICAL);
+        island.setPadding(dp(14), dp(8), dp(14), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.rgb(20, 20, 24));
+        bg.setCornerRadius(dp(22));
+        island.setBackground(bg);
+
+        pill = new TextView(this);
+        pill.setTextColor(Color.WHITE);
+        pill.setTextSize(16);
+        pill.setGravity(Gravity.CENTER);
+        pill.setMaxWidth(dp(240));
+        pill.setPadding(dp(6), dp(4), dp(6), dp(4));
+        island.addView(pill);
+
+        panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setVisibility(View.GONE);
+        button("● Record", v -> startCountdown());
+        button("▶ Play", v -> play());
+        button("Repeat: 1×", v -> {
+            loop = (loop + 1) % LOOPS.length;
+            ((Button) v).setText("Repeat: " + (LOOPS[loop] == 0 ? "∞" : LOOPS[loop] + "×"));
+        });
+        button("Speed: 1×", v -> {
+            speed = (speed + 1) % SPEEDS.length;
+            ((Button) v).setText("Speed: " + (SPEEDS[speed] == 0.5f ? "0.5" : "" + (int) SPEEDS[speed]) + "×");
+        });
+        button("Close", v -> stopSelf());
+        island.addView(panel);
+
+        params = new WindowManager.LayoutParams(-2, -2,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+        params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        params.y = dp(40);
+
+        // drag to move, tap to expand or collapse
+        pill.setOnTouchListener(new View.OnTouchListener() {
+            float downX, downY;
+            int startX, startY;
+            boolean moved;
+            public boolean onTouch(View v, MotionEvent e) {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    downX = e.getRawX(); downY = e.getRawY();
+                    startX = params.x; startY = params.y; moved = false;
+                } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                    float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
+                    if (Math.abs(dx) > dp(8) || Math.abs(dy) > dp(8)) moved = true;
+                    if (moved) {
+                        params.x = startX + (int) dx; params.y = startY + (int) dy;
+                        windows.updateViewLayout(island, params);
+                    }
+                } else if (e.getAction() == MotionEvent.ACTION_UP && !moved) {
+                    panel.setVisibility(panel.getVisibility() == View.GONE ? View.VISIBLE : View.GONE);
+                }
+                return true;
+            }
+        });
+        windows.addView(island, params);
+    }
+
+    private void button(String label, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setOnClickListener(l);
+        panel.addView(b, new LinearLayout.LayoutParams(dp(180), -2));
+    }
+
+    /** While recording or playing, touches go straight through the island to the app below. */
+    private void passThrough(boolean on) {
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | (on ? WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE : 0);
+        if (params.flags == flags) return;
+        params.flags = flags;
+        params.alpha = on ? 0.7f : 1f; // Android blocks pass-through touches above 0.8
+        if (on) panel.setVisibility(View.GONE);
+        windows.updateViewLayout(island, params);
+    }
+
+    private void startCountdown() {
+        if (input == null || countdown > 0) return;
+        panel.setVisibility(View.GONE);
+        countdown = 3;
+        handler.postDelayed(countDown, 1000);
+    }
+
+    private final Runnable countDown = new Runnable() {
+        public void run() {
+            if (--countdown > 0) { handler.postDelayed(this, 1000); return; }
+            try { if (input != null) input.startRecording(); }
+            catch (RemoteException e) { message = e.toString(); }
+        }
+    };
+
+    private final Runnable tick = new Runnable() {
+        public void run() {
+            int state = 0;
+            try {
+                if (input != null) {
+                    state = input.state();
+                    if (input.recordings() != saved) save();
+                    String error = input.lastError();
+                    if (!error.isEmpty()) message = error;
+                    else if (lastState == 2 && state == 0) message = "Playback done";
+                }
+            } catch (Exception e) { message = e.toString(); }
+            lastState = state;
+            passThrough(state != 0);
+            if (countdown > 0) pill.setText("Recording in " + countdown);
+            else if (state == 1) pill.setText("● REC · Vol− stops");
+            else if (state == 2) pill.setText("▶ Playing · Vol− stops");
+            else pill.setText(message);
+            handler.postDelayed(this, 150);
+        }
+    };
+
+    private File file() { return new File(getFilesDir(), "macro1.bin"); }
+
+    private void save() throws Exception {
+        int size = input.size();
+        if (size > 0) {
+            try (FileOutputStream out = new FileOutputStream(file())) {
+                for (int at = 0; at < size; ) {
+                    byte[] chunk = input.read(at);
+                    out.write(chunk);
+                    at += chunk.length;
+                }
+            }
+        }
+        saved = input.recordings();
+        message = size > 0 ? "Saved " + size / 17 + " events" : "Recorded nothing";
+    }
+
+    private void play() {
+        if (input == null) return;
+        panel.setVisibility(View.GONE);
+        try {
+            if (!file().exists()) { message = "Record something first"; return; }
+            byte[] all = Files.readAllBytes(file().toPath());
+            input.clear();
+            for (int at = 0; at < all.length; at += 68000) {
+                input.append(Arrays.copyOfRange(all, at, Math.min(all.length, at + 68000)));
+            }
+            message = "Ready";
+            // let the finger that pressed Play leave the screen first
+            handler.postDelayed(() -> {
+                try { if (input != null) input.startPlayback(LOOPS[loop], SPEEDS[speed]); }
+                catch (RemoteException e) { message = e.toString(); }
+            }, 500);
+        } catch (Exception e) { message = "Cannot play: " + e; }
+    }
+
+    @Override public void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        windows.removeView(island);
+        try { Shizuku.unbindUserService(args, connection, true); } catch (Exception ignored) {}
+        super.onDestroy();
+    }
+}

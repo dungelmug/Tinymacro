@@ -21,7 +21,7 @@ public class InputService extends IInputService.Stub {
 
     private final ByteArrayOutputStream data = new ByteArrayOutputStream();
     private static final int IDLE = 0, RECORDING = 1, PLAYING = 2;
-    private volatile int state = IDLE, recordings;
+    private volatile int state = IDLE, recordings, playRequests;
     private volatile boolean stop, listening;
     private volatile String error = "";
 
@@ -30,6 +30,7 @@ public class InputService extends IInputService.Stub {
     public void destroy() { System.exit(0); }
     public int state() { return state; }
     public int recordings() { return recordings; }
+    public int playRequests() { return playRequests; }
     public String lastError() { return error; }
     public synchronized int size() { return data.size(); }
     public synchronized void clear() { data.reset(); }
@@ -60,6 +61,7 @@ public class InputService extends IInputService.Stub {
     private synchronized void stopCurrent() {
         if (state == RECORDING) { state = IDLE; recordings++; }
         else if (state == PLAYING) stop = true;
+        else playRequests++; // idle: the app starts playback with its current settings
     }
 
     private void watch() throws Exception {

@@ -16,7 +16,6 @@ import rikka.shizuku.Shizuku;
 
 /** The floating island. Stays in the foreground so Android does not freeze the app. */
 public class IslandService extends Service {
-    private static final int[] LOOPS = {1, 5, 10, 0};
     private static final float[] SPEEDS = {1f, 2f, 0.5f};
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -26,7 +25,12 @@ public class IslandService extends Service {
     private TextView pill;
     private IInputService input;
     private Shizuku.UserServiceArgs args;
-    private int loop, speed, saved, lastState, countdown;
+    private int loops, speed, saved, played, lastState, countdown;
+    private Button repeat;
+    private GridLayout keypad;
+    private TextView typedView;
+    private LinearLayout entry;
+    private String typed = "";
     private String message = "Connecting to Shizuku…";
 
     private final ServiceConnection connection = new ServiceConnection() {
@@ -35,6 +39,7 @@ public class IslandService extends Service {
             try {
                 input.listen();
                 saved = input.recordings();
+                played = input.playRequests();
                 message = "Ready";
             } catch (RemoteException e) { message = e.toString(); }
         }
@@ -60,7 +65,7 @@ public class IslandService extends Service {
 
         build();
         args = new Shizuku.UserServiceArgs(new ComponentName(getPackageName(), InputService.class.getName()))
-                .daemon(false).processNameSuffix("input").version(3);
+                .daemon(false).processNameSuffix("input").version(4);
         try { Shizuku.bindUserService(args, connection); }
         catch (Exception e) { message = "Shizuku error: " + e.getMessage(); }
         handler.post(tick);
@@ -91,16 +96,15 @@ public class IslandService extends Service {
         panel.setVisibility(View.GONE);
         button("● Record", v -> startCountdown());
         button("▶ Play", v -> play());
-        button("Repeat: 1×", v -> {
-            loop = (loop + 1) % LOOPS.length;
-            ((Button) v).setText("Repeat: " + (LOOPS[loop] == 0 ? "∞" : LOOPS[loop] + "×"));
-        });
+        loops = getSharedPreferences("settings", MODE_PRIVATE).getInt("loops", 1);
+        repeat = button(repeatLabel(), v -> showKeypad(true));
         button("Speed: 1×", v -> {
             speed = (speed + 1) % SPEEDS.length;
             ((Button) v).setText("Speed: " + (SPEEDS[speed] == 0.5f ? "0.5" : "" + (int) SPEEDS[speed]) + "×");
         });
         button("Close", v -> stopSelf());
         island.addView(panel);
+        buildKeypad();
 
         params = new WindowManager.LayoutParams(-2, -2,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -125,7 +129,9 @@ public class IslandService extends Service {
                         windows.updateViewLayout(island, params);
                     }
                 } else if (e.getAction() == MotionEvent.ACTION_UP && !moved) {
-                    panel.setVisibility(panel.getVisibility() == View.GONE ? View.VISIBLE : View.GONE);
+                    boolean open = panel.getVisibility() == View.VISIBLE || entry.getVisibility() == View.VISIBLE;
+                    entry.setVisibility(View.GONE);
+                    panel.setVisibility(open ? View.GONE : View.VISIBLE);
                 }
                 return true;
             }
@@ -133,12 +139,68 @@ public class IslandService extends Service {
         windows.addView(island, params);
     }
 
-    private void button(String label, View.OnClickListener l) {
+    private String repeatLabel() { return "Repeat: " + (loops == 0 ? "∞" : loops + "×"); }
+
+    /** Own number pad: an overlay that takes keyboard focus would get in the way of other apps. */
+    private void buildKeypad() {
+        entry = new LinearLayout(this);
+        entry.setOrientation(LinearLayout.VERTICAL);
+        entry.setVisibility(View.GONE);
+        typedView = new TextView(this);
+        typedView.setTextColor(Color.WHITE);
+        typedView.setTextSize(18);
+        typedView.setGravity(Gravity.CENTER);
+        entry.addView(typedView);
+        keypad = new GridLayout(this);
+        keypad.setColumnCount(3);
+        for (String k : new String[]{"1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "OK", "∞", "Cancel"}) {
+            Button b = new Button(this);
+            b.setText(k);
+            b.setAllCaps(false);
+            b.setMinWidth(0);
+            b.setMinimumWidth(0);
+            b.setOnClickListener(v -> press(k));
+            keypad.addView(b, new ViewGroup.LayoutParams(dp(68), -2));
+        }
+        entry.addView(keypad);
+        island.addView(entry);
+    }
+
+    private void showKeypad(boolean show) {
+        typed = "";
+        typedView.setText("Loops: type a number");
+        entry.setVisibility(show ? View.VISIBLE : View.GONE);
+        panel.setVisibility(show ? View.GONE : View.VISIBLE);
+    }
+
+    private void press(String k) {
+        if (k.equals("Cancel")) { showKeypad(false); return; }
+        if (k.equals("∞")) { setLoops(0); return; }
+        if (k.equals("OK")) {
+            int n = typed.isEmpty() ? 0 : Integer.parseInt(typed);
+            if (n > 0) setLoops(n); else showKeypad(false);
+            return;
+        }
+        if (k.equals("⌫")) {
+            if (!typed.isEmpty()) typed = typed.substring(0, typed.length() - 1);
+        } else if (typed.length() < 6) typed += k;
+        typedView.setText("Loops: " + typed);
+    }
+
+    private void setLoops(int n) {
+        loops = n;
+        getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("loops", n).apply();
+        repeat.setText(repeatLabel());
+        showKeypad(false);
+    }
+
+    private Button button(String label, View.OnClickListener l) {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
         b.setOnClickListener(l);
         panel.addView(b, new LinearLayout.LayoutParams(dp(180), -2));
+        return b;
     }
 
     /** While recording or playing, touches go straight through the island to the app below. */
@@ -148,7 +210,10 @@ public class IslandService extends Service {
         if (params.flags == flags) return;
         params.flags = flags;
         params.alpha = on ? 0.7f : 1f; // Android blocks pass-through touches above 0.8
-        if (on) panel.setVisibility(View.GONE);
+        if (on) {
+            panel.setVisibility(View.GONE);
+            entry.setVisibility(View.GONE);
+        }
         windows.updateViewLayout(island, params);
     }
 
@@ -174,6 +239,14 @@ public class IslandService extends Service {
                 if (input != null) {
                     state = input.state();
                     if (input.recordings() != saved) save();
+                    int requests = input.playRequests();
+                    if (requests != played) {
+                        played = requests;
+                        if (countdown > 0) { // Volume Down during the countdown cancels it
+                            countdown = 0;
+                            handler.removeCallbacks(countDown);
+                        } else play();
+                    }
                     String error = input.lastError();
                     if (!error.isEmpty()) message = error;
                     else if (lastState == 2 && state == 0) message = "Playback done";
@@ -219,7 +292,7 @@ public class IslandService extends Service {
             message = "Ready";
             // let the finger that pressed Play leave the screen first
             handler.postDelayed(() -> {
-                try { if (input != null) input.startPlayback(LOOPS[loop], SPEEDS[speed]); }
+                try { if (input != null) input.startPlayback(loops, SPEEDS[speed]); }
                 catch (RemoteException e) { message = e.toString(); }
             }, 500);
         } catch (Exception e) { message = "Cannot play: " + e; }

@@ -31,7 +31,8 @@ public class IslandService extends Service {
     private TextView typedView;
     private LinearLayout entry;
     private String typed = "";
-    private String message = "Connecting to Shizuku…";
+    private String message = "Connecting to Shizuku…", shownError = "";
+    private long messageUntil, recordStart; // 0 means the message stays
 
     private final ServiceConnection connection = new ServiceConnection() {
         public void onServiceConnected(ComponentName c, IBinder b) {
@@ -41,13 +42,24 @@ public class IslandService extends Service {
                 saved = input.recordings();
                 played = input.playRequests();
                 message = "Ready";
-            } catch (RemoteException e) { message = e.toString(); }
+            } catch (RemoteException e) { show(e.toString()); }
         }
         public void onServiceDisconnected(ComponentName c) {
             input = null;
-            message = "Helper stopped. Close and reopen.";
+            message = "Helper stopped. Quit and reopen.";
+            messageUntil = 0;
         }
     };
+
+    /** A passing message; the island goes back to "Ready" afterwards. */
+    private void show(String text) {
+        message = text;
+        messageUntil = SystemClock.elapsedRealtime() + (text.contains("failed") || text.contains("Cannot") ? 8000 : 3000);
+    }
+
+    private static String clock(long ms) {
+        return String.format(java.util.Locale.ROOT, "%d:%02d.%d", ms / 60000, ms / 1000 % 60, ms / 100 % 10);
+    }
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
@@ -65,7 +77,7 @@ public class IslandService extends Service {
 
         build();
         args = new Shizuku.UserServiceArgs(new ComponentName(getPackageName(), InputService.class.getName()))
-                .daemon(false).processNameSuffix("input").version(5);
+                .daemon(false).processNameSuffix("input").version(6);
         try { Shizuku.bindUserService(args, connection); }
         catch (Exception e) { message = "Shizuku error: " + e.getMessage(); }
         handler.post(tick);
@@ -87,9 +99,10 @@ public class IslandService extends Service {
         pill.setTextColor(Color.WHITE);
         pill.setTextSize(16);
         pill.setGravity(Gravity.CENTER);
-        pill.setMaxWidth(dp(240));
-        pill.setPadding(dp(6), dp(4), dp(6), dp(4));
-        island.addView(pill);
+        pill.setMaxWidth(dp(260));
+        pill.setMinWidth(dp(150));
+        pill.setPadding(dp(6), dp(8), dp(6), dp(8));
+        island.addView(pill, new LinearLayout.LayoutParams(-1, -2)); // the whole top bar is tappable
 
         panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -102,7 +115,8 @@ public class IslandService extends Service {
             speed = (speed + 1) % SPEEDS.length;
             ((Button) v).setText("Speed: " + (SPEEDS[speed] == 0.5f ? "0.5" : "" + (int) SPEEDS[speed]) + "×");
         });
-        button("Close", v -> stopSelf());
+        button("▲ Hide menu", v -> panel.setVisibility(View.GONE));
+        button("✕ Quit", v -> stopSelf());
         island.addView(panel);
         buildKeypad();
 
@@ -228,7 +242,7 @@ public class IslandService extends Service {
         public void run() {
             if (--countdown > 0) { handler.postDelayed(this, 1000); return; }
             try { if (input != null) input.startRecording(); }
-            catch (RemoteException e) { message = e.toString(); }
+            catch (RemoteException e) { show(e.toString()); }
         }
     };
 
@@ -248,17 +262,26 @@ public class IslandService extends Service {
                         } else play();
                     }
                     String error = input.lastError();
-                    if (!error.isEmpty()) message = error;
-                    else if (lastState == 2 && state == 0) message = "Playback done";
+                    if (!error.equals(shownError)) {
+                        shownError = error;
+                        if (!error.isEmpty()) show(error);
+                    } else if (lastState == 2 && state == 0 && error.isEmpty()) show("Playback done");
                 }
-            } catch (Exception e) { message = e.toString(); }
+            } catch (Exception e) { show(e.toString()); }
+            long now = SystemClock.elapsedRealtime();
+            if (state == 1 && lastState != 1) recordStart = now;
+            if (messageUntil != 0 && now > messageUntil) { message = "Ready"; messageUntil = 0; }
             lastState = state;
             passThrough(state != 0);
-            if (countdown > 0) pill.setText("Recording in " + countdown);
-            else if (state == 1) pill.setText("● REC · Vol− stops");
-            else if (state == 2) pill.setText("▶ Playing · Vol− stops");
-            else pill.setText(message);
-            handler.postDelayed(this, 150);
+            String text = message;
+            if (countdown > 0) text = "Recording in " + countdown;
+            else if (state == 1) text = "● REC " + clock(now - recordStart);
+            else if (state == 2) {
+                try { text = "▶ " + clock(input.remaining()); }
+                catch (Exception e) { text = "▶ Playing"; }
+            }
+            pill.setText(text);
+            handler.postDelayed(this, 100);
         }
     };
 
@@ -277,26 +300,28 @@ public class IslandService extends Service {
             }
         }
         saved = input.recordings();
-        message = hasInput ? "Saved " + (size / 17 - 2) + " events" : "Recorded nothing";
+        show(hasInput ? "Saved " + (size / 17 - 2) + " events" : "Recorded nothing");
     }
 
     private void play() {
         if (input == null) return;
         panel.setVisibility(View.GONE);
         try {
-            if (!file().exists()) { message = "Record something first"; return; }
+            if (!file().exists()) { show("Record something first"); return; }
             byte[] all = Files.readAllBytes(file().toPath());
             input.clear();
             for (int at = 0; at < all.length; at += 68000) {
                 input.append(Arrays.copyOfRange(all, at, Math.min(all.length, at + 68000)));
             }
             message = "Ready";
+            messageUntil = 0;
+            shownError = "";
             // let the finger that pressed Play leave the screen first
             handler.postDelayed(() -> {
                 try { if (input != null) input.startPlayback(loops, SPEEDS[speed]); }
-                catch (RemoteException e) { message = e.toString(); }
+                catch (RemoteException e) { show(e.toString()); }
             }, 500);
-        } catch (Exception e) { message = "Cannot play: " + e; }
+        } catch (Exception e) { show("Cannot play: " + e); }
     }
 
     @Override public void onDestroy() {

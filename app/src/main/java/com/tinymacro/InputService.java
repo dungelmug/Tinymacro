@@ -23,6 +23,7 @@ public class InputService extends IInputService.Stub {
     private static final int IDLE = 0, RECORDING = 1, PLAYING = 2;
     private volatile int state = IDLE, recordings, playRequests;
     private volatile boolean stop, listening;
+    private volatile long loopEnds;
     private volatile String error = "";
 
     public InputService() {}
@@ -32,6 +33,10 @@ public class InputService extends IInputService.Stub {
     public int recordings() { return recordings; }
     public int playRequests() { return playRequests; }
     public String lastError() { return error; }
+    /** Milliseconds left of the current loop. */
+    public long remaining() {
+        return state == PLAYING ? Math.max(0, (loopEnds - SystemClock.elapsedRealtimeNanos()) / 1_000_000) : 0;
+    }
     public synchronized int size() { return data.size(); }
     public synchronized void clear() { data.reset(); }
     public synchronized void append(byte[] c) { data.write(c, 0, c.length); }
@@ -124,13 +129,17 @@ public class InputService extends IInputService.Stub {
 
     public synchronized void startPlayback(int loops, float speed) {
         if (state != IDLE || data.size() == 0) return;
-        state = PLAYING; stop = false; error = "";
         byte[] macro = data.toByteArray();
+        ByteBuffer times = ByteBuffer.wrap(macro);
+        long length = (long) ((times.getLong(macro.length - RECORD) - times.getLong(0)) * 1000 / speed);
+        loopEnds = SystemClock.elapsedRealtimeNanos() + length;
+        state = PLAYING; stop = false; error = "";
         new Thread(() -> {
             Player player = null;
             try {
                 player = new Player();
                 for (int i = 0; loops == 0 ? !stop : i < loops && !stop; i++) {
+                    loopEnds = SystemClock.elapsedRealtimeNanos() + length;
                     play(macro, speed, player);
                     player.cancel(); // never carry a held finger into the next round
                     pause(SystemClock.elapsedRealtimeNanos() + 20_000_000L);

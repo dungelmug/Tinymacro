@@ -7,6 +7,7 @@ interface IInputService {
     int state() = 10;
     int recordings() = 11;
     int playRequests() = 12;
+    long remaining() = 13;
     void startPlayback(int loops, float speed) = 2;
     int size() = 4;
     byte[] read(int offset) = 5;

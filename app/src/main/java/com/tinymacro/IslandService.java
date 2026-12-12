@@ -60,7 +60,7 @@ public class IslandService extends Service {
 
         build();
         args = new Shizuku.UserServiceArgs(new ComponentName(getPackageName(), InputService.class.getName()))
-                .daemon(false).processNameSuffix("input").version(2);
+                .daemon(false).processNameSuffix("input").version(3);
         try { Shizuku.bindUserService(args, connection); }
         catch (Exception e) { message = "Shizuku error: " + e.getMessage(); }
         handler.post(tick);

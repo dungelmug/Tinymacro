@@ -116,27 +116,29 @@ public class InputService extends IInputService.Stub {
         state = PLAYING; stop = false; error = "";
         byte[] macro = data.toByteArray();
         new Thread(() -> {
-            Map<Integer, FileDescriptor> out = new HashMap<>();
-            Map<Integer, Set<Integer>> touching = new HashMap<>();
+            Player player = null;
             try {
+                player = new Player();
                 for (int i = 0; loops == 0 ? !stop : i < loops && !stop; i++) {
-                    play(macro, speed, out, touching);
+                    play(macro, speed, player);
+                    player.cancel(); // never carry a held finger into the next round
                     pause(SystemClock.elapsedRealtimeNanos() + 500_000_000L);
                 }
             } catch (Exception e) {
-                error = "Playback failed: " + e;
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                error = "Playback failed: " + cause;
             } finally {
-                release(out, touching);
+                if (player != null) {
+                    try { player.cancel(); } catch (Exception e) { error = "Cleanup failed: " + e; }
+                }
                 state = IDLE;
             }
         }).start();
     }
 
-    private void play(byte[] macro, float speed, Map<Integer, FileDescriptor> out,
-                      Map<Integer, Set<Integer>> touching) throws Exception {
+    private void play(byte[] macro, float speed, Player player) throws Exception {
         ByteBuffer m = ByteBuffer.wrap(macro);
         long first = -1, start = SystemClock.elapsedRealtimeNanos();
-        Map<Integer, Integer> slots = new HashMap<>();
         while (m.remaining() >= RECORD && !stop) {
             long t = m.getLong();
             int dev = m.get() & 0xff;
@@ -145,18 +147,7 @@ public class InputService extends IInputService.Stub {
             if (first < 0) first = t;
             pause(start + (long) ((t - first) * 1000 / speed));
             if (stop) return;
-            FileDescriptor fd = out.get(dev);
-            if (fd == null) {
-                fd = Os.open("/dev/input/event" + dev, OsConstants.O_WRONLY, 0);
-                out.put(dev, fd);
-            }
-            write(fd, type, code, value);
-            if (type == EV_ABS && code == ABS_MT_SLOT) slots.put(dev, value);
-            if (type == EV_ABS && code == ABS_MT_TRACKING_ID) {
-                Set<Integer> s = touching.computeIfAbsent(dev, k -> new HashSet<>());
-                int slot = slots.getOrDefault(dev, 0);
-                if (value == -1) s.remove(slot); else s.add(slot);
-            }
+            player.feed(dev, type, code, value);
         }
     }
 
@@ -165,31 +156,6 @@ public class InputService extends IInputService.Stub {
         while (!stop && (left = until - SystemClock.elapsedRealtimeNanos()) > 0) {
             try { Thread.sleep(Math.min(left / 1_000_000, 50), (int) (left % 1_000_000)); }
             catch (InterruptedException e) { return; }
-        }
-    }
-
-    private void write(FileDescriptor fd, int type, int code, int value) throws Exception {
-        ByteBuffer b = ByteBuffer.allocate(eventSize).order(ByteOrder.nativeOrder());
-        b.position(timeSize); // the kernel fills in the time
-        b.putShort((short) type).putShort((short) code).putInt(value);
-        Os.write(fd, b.array(), 0, eventSize);
-    }
-
-    /** Lifts any finger still down, so stopping early cannot leave the screen stuck. */
-    private void release(Map<Integer, FileDescriptor> out, Map<Integer, Set<Integer>> touching) {
-        for (Map.Entry<Integer, FileDescriptor> e : out.entrySet()) {
-            try {
-                Set<Integer> s = touching.get(e.getKey());
-                if (s != null && !s.isEmpty()) {
-                    for (int slot : s) {
-                        write(e.getValue(), EV_ABS, ABS_MT_SLOT, slot);
-                        write(e.getValue(), EV_ABS, ABS_MT_TRACKING_ID, -1);
-                    }
-                    write(e.getValue(), EV_KEY, BTN_TOUCH, 0);
-                    write(e.getValue(), EV_SYN, 0, 0);
-                }
-                Os.close(e.getValue());
-            } catch (Exception ex) { error = "Cleanup failed: " + ex; }
         }
     }
 }
